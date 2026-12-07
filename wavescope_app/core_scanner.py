@@ -1850,7 +1850,7 @@ def _inherit_radio_params(aps: List[AccessPoint]) -> None:
 
 # ─────────────────────────────────────────────────────────────────────────────
 class WiFiScanner(QThread):
-    """Background thread: periodically calls nmcli and emits fresh AP list.
+    """Background thread: periodically scans through the platform backend.
 
     Every emitted AccessPoint is a private copy, so the GUI thread can
     mutate what it receives without racing the worker's linger cache.
@@ -1858,12 +1858,16 @@ class WiFiScanner(QThread):
 
     data_ready = pyqtSignal(list)  # list[AccessPoint]
     scan_error = pyqtSignal(str)
+    # Emitted when Location Services stops covering identities that were
+    # already published, so views that keep their own history drop them.
+    identities_revoked = pyqtSignal()
     source_active = pyqtSignal(str)  # data source actually used this cycle
     status_note = pyqtSignal(str)  # neutral state description (no interface, no NM, …)
 
     # Data sources
     SOURCE_IW = "iw"  # kernel scan cache via iw (single source of truth)
     SOURCE_NM = "nm"  # legacy: nmcli list, enriched with iw
+    SOURCE_COREWLAN = "corewlan"  # native macOS Wi-Fi API
 
     # NetworkManager rate-limits user-requested rescans (~10 s); rescanning
     # more often just returns the cached list, so rescans are time-based.
@@ -1871,7 +1875,10 @@ class WiFiScanner(QThread):
 
     def __init__(self, interval_sec: int = 2, linger_secs: float = 120.0, source: str = "iw"):
         super().__init__()
-        self._source = source if source in (self.SOURCE_IW, self.SOURCE_NM) else self.SOURCE_IW
+        if IS_MACOS:
+            self._source = self.SOURCE_COREWLAN
+        else:
+            self._source = source if source in (self.SOURCE_IW, self.SOURCE_NM) else self.SOURCE_IW
         self._interval = interval_sec
         self._linger_secs = linger_secs
         # bssid_lower → (AccessPoint, last_seen_monotonic)
@@ -1879,6 +1886,13 @@ class WiFiScanner(QThread):
         self._stop_event = threading.Event()
         self._clear_cache_requested = False
         self._survey = SurveyTracker()
+        # cancel_generation() sets this under the lock before an in-flight
+        # CoreWLAN call returns. Publish checks it so that generation's
+        # results are never delivered. One WiFiScanner is one generation.
+        self._emit_lock = threading.Lock()
+        self._generation_cancelled = False
+        self._permission_withheld = False
+        self.generation = 0
 
     def set_interval(self, secs: int):
         self._interval = secs
@@ -1890,6 +1904,24 @@ class WiFiScanner(QThread):
     def request_cache_clear(self):
         """Drop lingering APs on the next cycle (e.g. after an OUI DB update)."""
         self._clear_cache_requested = True
+
+    def cancel_generation(self) -> None:
+        """Ignore any result this scanner has not published yet."""
+        with self._emit_lock:
+            self._generation_cancelled = True
+
+    def _publish(self, fn) -> bool:
+        """Publish one result if this generation is still current.
+
+        The check and the emit share the lock with cancel_generation(), so a
+        pause that lands after the native call returns cannot publish.
+        Returns False when the caller should leave the scan loop.
+        """
+        with self._emit_lock:
+            if self._generation_cancelled or self._stop_event.is_set():
+                return False
+            fn()
+            return True
 
     def _trigger_rescan(self) -> None:
         """Ask NetworkManager for a fresh scan (iw source).
@@ -1920,6 +1952,9 @@ class WiFiScanner(QThread):
         )
 
     def run(self):
+        if self._source == self.SOURCE_COREWLAN:
+            self._run_corewlan()
+            return
         last_rescan = -1e9
         cycle = 0
         while not self._stop_event.is_set():
@@ -1986,6 +2021,70 @@ class WiFiScanner(QThread):
             # Interruptible sleep: stop() wakes this immediately.
             self._stop_event.wait(self._interval)
 
+    def _run_corewlan(self) -> None:
+        # The synchronous native scan runs off the UI thread. CoreWLAN has
+        # no cancellation API: retain this QThread until an in-flight scan
+        # returns, and never emit a late result after pause/close.
+        from .macos_wifi import LocationPermissionError, scan_corewlan
+
+        while not self._stop_event.is_set():
+            try:
+                aps, note = scan_corewlan(self._stop_event)
+                if not self._publish_corewlan(aps, note):
+                    break
+            except LocationPermissionError as exc:
+                if not self._publish_permission_loss(exc):
+                    break
+            except Exception as exc:
+                if not self._publish_scan_failure(exc):
+                    break
+            self._stop_event.wait(max(self._interval, 1))
+
+    def _publish_corewlan(self, aps, note: str) -> bool:
+        def emit():
+            self._permission_withheld = False
+            self._emit_note(note)
+            self.source_active.emit(self.SOURCE_COREWLAN)
+            self.data_ready.emit(self._merge_linger(aps))
+
+        return self._publish(emit)
+
+    def _publish_permission_loss(self, exc: Exception) -> bool:
+        """Drop cached identities and clear every view once per denial.
+
+        A pending authorization takes the same path: nothing scanned under
+        an earlier grant may stay visible while the prompt is open. It is
+        reported as a note only, because waiting is not a failure.
+        """
+        from .macos_wifi import LocationPermissionPending
+
+        text = str(exc)
+        pending = isinstance(exc, LocationPermissionPending)
+
+        def emit():
+            had_identities = bool(self._seen_cache) or not self._permission_withheld
+            self._seen_cache.clear()
+            self._permission_withheld = True
+            self._emit_note(text)
+            if had_identities:
+                self.data_ready.emit([])
+                self.identities_revoked.emit()
+            if not pending:
+                self.scan_error.emit(text)
+
+        return self._publish(emit)
+
+    def _publish_scan_failure(self, exc: Exception) -> bool:
+        # A radio or API failure is not an empty RF scan and it is not a
+        # permission change, so the last published rows stay put.
+        text = str(exc)
+
+        def emit():
+            self._emit_note(text)
+            self.scan_error.emit(text)
+
+        return self._publish(emit)
+
     def _emit_note(self, text: str) -> None:
         """Emit status_note only when the text changes (keeps the GUI quiet)."""
         if text != getattr(self, "_last_note", None):
@@ -2029,9 +2128,13 @@ class WiFiScanner(QThread):
     def stop(self, wait_ms: Optional[int] = 5000) -> bool:
         """Ask the thread to exit; returns True once it has finished.
 
-        Running subprocesses are killed within ~200 ms (see run_tool), so the
-        default 5 s wait is ample.  Pass wait_ms=None to wait indefinitely.
+        Linux subprocesses are killed within ~200 ms (see run_tool). An
+        in-flight CoreWLAN call must return before the thread can exit.
+        Pass wait_ms=None to wait until all native work has finished.
+        The current generation is cancelled before the wait, so a call that
+        returns during or after stop() does not publish.
         """
+        self.cancel_generation()
         self._stop_event.set()
         if wait_ms is None:
             return self.wait()

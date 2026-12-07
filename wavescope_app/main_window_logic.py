@@ -245,8 +245,8 @@ class MainWindowLogicMixin:
         _inherit_radio_params(aps)
 
     def _on_data(self, aps: List[AccessPoint]):
-        if self.sender() is not None and self.sender() is not self._scanner:
-            return  # late emission from a scanner that is shutting down
+        if not self._scan_signal_is_current():
+            return  # late emission from a cancelled scan generation
 
         # ── sticky-nonzero field restoration ────────────────────────────────
         # For nmcli/iw fields that can transiently return 0/""/None even though
@@ -477,6 +477,8 @@ class MainWindowLogicMixin:
             self._connection_widget.setStyleSheet(details_style)
 
     def _on_error(self, msg: str):
+        if not self._scan_signal_is_current():
+            return
         self.statusBar().showMessage(f"⚠ Scanner error: {msg}")
 
     def _on_col_resized(self, col: int, old_size: int, new_size: int):
@@ -507,18 +509,112 @@ class MainWindowLogicMixin:
 
     # ── Scanner lifecycle ────────────────────────────────────────────────
 
-    def _start_scanner(self) -> None:
-        """Create and start a scanner using the current toolbar settings."""
-        self._scanner = WiFiScanner(
+    def _scanner_stop_timeout(self) -> int:
+        """How long the UI thread may block while asking a scanner to exit.
+
+        CoreWLAN has no cancel API. Waiting on it freezes the window and
+        still cannot stop the native call, so macOS returns immediately and
+        the state machine below starts the next scan only after this one
+        leaves scanForNetworks.
+        """
+        return 0 if IS_MACOS else 3000
+
+    def _retired_scan_running(self) -> bool:
+        return any(sc.isRunning() for sc in self._retired_scanners)
+
+    def _scan_signal_is_current(self) -> bool:
+        """True for direct UI calls and for the scanner generation still in force.
+
+        A queued signal keeps its sender. After pause/resume that sender's
+        generation no longer matches, and its rows/errors are ignored.
+        Direct calls (review mode, tests) have no sender and always apply.
+        Slots invoked by _connect_scanner already matched the generation;
+        sender() is not reliable once that slot has called into these handlers.
+        """
+        if getattr(self, "_in_scan_delivery", False):
+            return True
+        sender = self.sender()
+        if sender is None:
+            return True
+        generation = getattr(sender, "generation", None)
+        if generation is None:
+            return sender is self._scanner
+        return generation == self._scan_generation and sender is self._scanner
+
+    def _deliver_scan_signal(self, fn, *args) -> None:
+        self._in_scan_delivery = True
+        try:
+            fn(*args)
+        finally:
+            self._in_scan_delivery = False
+
+    def _connect_scanner(self, scanner, generation: int) -> None:
+        """Deliver this scanner's signals only while its generation is current.
+
+        The generation is closed over here so a signal queued before pause
+        is ignored even if QObject.sender() is unavailable when it is delivered.
+        """
+
+        def current() -> bool:
+            return generation == self._scan_generation and scanner is self._scanner
+
+        def on_data(aps, current=current):
+            if current():
+                self._deliver_scan_signal(self._on_data, aps)
+
+        def on_error(msg, current=current):
+            if current():
+                self._deliver_scan_signal(self._on_error, msg)
+
+        def on_source(source, current=current):
+            if current():
+                self._deliver_scan_signal(self._on_source_active, source)
+
+        def on_note(text, current=current):
+            if current():
+                self._deliver_scan_signal(self._on_status_note, text)
+
+        def on_revoked(current=current):
+            if current():
+                self._deliver_scan_signal(self._history_graph.clear)
+
+        # Keep the callables alive for as long as the scanner is.
+        scanner._signal_slots = (on_data, on_error, on_source, on_note, on_revoked)
+        scanner.data_ready.connect(on_data)
+        scanner.scan_error.connect(on_error)
+        scanner.source_active.connect(on_source)
+        scanner.status_note.connect(on_note)
+        scanner.identities_revoked.connect(on_revoked)
+
+    def _start_scanner(self) -> bool:
+        """Create and start a scanner using the current toolbar settings.
+
+        Returns False when a previous native scan is still in flight. The
+        finished signal of that scan starts this one, so two CoreWLAN scans
+        are never outstanding together.
+        """
+        if self._closing:
+            return False
+        if self._retired_scan_running():
+            self._start_when_idle = True
+            self.statusBar().showMessage(
+                "Waiting for the current scan to finish before starting another…"
+            )
+            return False
+        self._start_when_idle = False
+        self._scan_generation += 1
+        generation = self._scan_generation
+        scanner = WiFiScanner(
             interval_sec=REFRESH_INTERVALS[self._interval_combo.currentIndex()],
             linger_secs=float(self._linger_spin.value()),
             source=self._data_source,
         )
-        self._scanner.data_ready.connect(self._on_data)
-        self._scanner.scan_error.connect(self._on_error)
-        self._scanner.source_active.connect(self._on_source_active)
-        self._scanner.status_note.connect(self._on_status_note)
-        self._scanner.start()
+        scanner.generation = generation
+        self._connect_scanner(scanner, generation)
+        # Assign before start so a fast first result still sees this scanner.
+        self._scanner = scanner
+        scanner.start()
+        return True
 
     def show_tool_notices(self, notes: List[str]) -> None:
         """Show absent-optional-tool notes in the in-window banner."""
@@ -534,6 +630,8 @@ class MainWindowLogicMixin:
         Kept in _state_note so _on_data can show it in the status bar and,
         while the table is empty, in the overlay instead of "Scanning…".
         """
+        if not self._scan_signal_is_current():
+            return
         self._state_note = text
         if hasattr(self, "_scan_overlay"):
             self._scan_overlay_lbl.setText(text or "Scanning for networks…")
@@ -548,18 +646,24 @@ class MainWindowLogicMixin:
     def _on_source_change(self, source: str) -> None:
         """Switch data source: restart the scanner and drop per-BSS caches,
         so values from one source never linger into the other."""
-        if source == self._data_source:
+        if source not in self._source_actions or source == self._data_source:
             return
         self._data_source = source
         for cache in (self._sticky_cache, self._iw_cache, self._iw_seen_at, self._conn_counter_prev):
             cache.clear()
         if self._scanner is not None:  # not paused
-            self._stop_scanner()
-            self._start_scanner()
+            self._scan_generation += 1
+            self._stop_scanner(self._scanner_stop_timeout())
+            if not self._start_scanner():
+                return
         self.statusBar().showMessage("Data source changed — re-scanning…")
 
     def _on_source_active(self, source: str) -> None:
-        if source == "iw":
+        if not self._scan_signal_is_current():
+            return
+        if source == "corewlan":
+            txt, tip = "  Source: CoreWLAN  ", "Native macOS Wi-Fi scans"
+        elif source == "iw":
             txt, tip = "  Source: iw  ", "Kernel scan cache via iw"
         else:
             txt, tip = "  Source: NetworkManager  ", "NetworkManager + iw (legacy)"
@@ -582,21 +686,51 @@ class MainWindowLogicMixin:
             return
         if not sc.stop(wait_ms):
             self._retired_scanners.append(sc)
-            sc.finished.connect(lambda s=sc: self._retired_scanners.remove(s) if s in self._retired_scanners else None)
+            sc.finished.connect(lambda s=sc: self._deliver_retired_scanner_finished(s))
+
+    def _deliver_retired_scanner_finished(self, scanner) -> None:
+        """Run the finished handler on the GUI thread.
+
+        QThread.finished is emitted from the worker. A plain callable would
+        run there; widget updates and the next QThread must be started on
+        the thread that owns this window. Close-path fakes emit on the GUI
+        thread and need the handler immediately, before close() continues.
+        """
+        app = QApplication.instance()
+        if app is not None and QThread.currentThread() is not app.thread():
+            QTimer.singleShot(0, self, lambda s=scanner: self._on_retired_scanner_finished(s))
+            return
+        self._on_retired_scanner_finished(scanner)
+
+    def _on_retired_scanner_finished(self, scanner) -> None:
+        try:
+            self._retired_scanners.remove(scanner)
+        except ValueError:
+            return
+        if self._closing or not self._start_when_idle or self._retired_scan_running():
+            return
+        self._start_scanner()
 
     def _on_pause(self, paused: bool):
         if paused:
-            self._stop_scanner()
+            # Invalidate before stop so a result already queued, or one that
+            # returns from the native call during the wait, is not applied.
+            self._start_when_idle = False
+            self._scan_generation += 1
+            self._stop_scanner(self._scanner_stop_timeout())
             self._btn_pause.setText("▶ Resume")
             self.statusBar().showMessage("Paused — click Resume to continue scanning")
         else:
             if self._review_mode:
                 self._end_review_banner()
-            self._start_scanner()
             self._btn_pause.setText("⏸ Pause")
-            self.statusBar().showMessage("Resumed scanning…")
+            if self._start_scanner():
+                self.statusBar().showMessage("Resumed scanning…")
 
     def _on_monitor_mode(self):
+        if IS_MACOS:
+            self.statusBar().showMessage("Packet capture is currently supported on Linux only.")
+            return
         picker = CaptureTypeDialog(parent=self)
         if picker.exec() != QDialog.DialogCode.Accepted:
             return
@@ -988,7 +1122,7 @@ class MainWindowLogicMixin:
         gen_color = IW_GEN_COLORS.get(ap.wifi_gen, SEC_OTHER)
         if ap.wifi_gen and ap.gen_inferred:
             gen_html = badge(f"≥ {ap.wifi_gen}", gen_color) + "<br>" + dim(
-                "Inferred from the 6 GHz band — iw has no beacon data for this BSSID"
+                "Inferred from the 6 GHz band — no decoded PHY capabilities for this BSSID"
             )
         elif ap.wifi_gen:
             gen_html = badge(f"{ap.wifi_gen}  ·  {ap.protocol}", gen_color)
@@ -1087,7 +1221,7 @@ class MainWindowLogicMixin:
                 uc = SIG_EXCELLENT
             util_html = f'<span style="color:{uc};font-size:15px;font-weight:700">{util_pct}%</span>'
         else:
-            util_html = dim("No BSS Load IE")
+            util_html = dim("BSS Load not reported")
 
         # ── Roaming ───────────────────────────────────────────────────────
         kvr_items: List[str] = []
@@ -1226,7 +1360,7 @@ class MainWindowLogicMixin:
         if ap.bandwidth_mhz > 20 and int(center) != ap.freq_mhz:
             freq_text += f"  ·  {int(center)} MHz block center"
         v["frequency"].setText(freq_text)
-        width_txt = f"{ap.bandwidth_mhz} MHz"
+        width_txt = f"{ap.bandwidth_mhz} MHz" if ap.bandwidth_mhz else dim("Not reported")
         if ap.iw_80p80:
             width_txt = "80+80 MHz (non-contiguous)"
             if ap.iw_center_freq2:
@@ -1240,19 +1374,19 @@ class MainWindowLogicMixin:
         v["beacon_interval"].setText(
             f"{ap.beacon_interval_tu} TU"
             if ap.beacon_interval_tu is not None
-            else dim("Not advertised")
+            else dim("Not reported")
         )
         v["dtim_period"].setText(
-            str(ap.dtim_period) if ap.dtim_period is not None else dim("Not advertised")
+            str(ap.dtim_period) if ap.dtim_period is not None else dim("Not reported")
         )
-        v["phy_caps"].setText(ap.phy_cap_summary or dim("Not advertised"))
-        v["he_features"].setText(ap.he_eht_features or dim("Not advertised"))
+        v["phy_caps"].setText(ap.phy_cap_summary or dim("Not reported"))
+        v["he_features"].setText(ap.he_eht_features or dim("Not reported"))
         v["signal"].setText(
             f'<span style="color:{sig_col};font-size:15px;font-weight:700">'
             f"{ap.signal}%&nbsp;</span>"
             f'<span style="color:{sig_col}">({ap.dbm} dBm)</span>'
         )
-        v["max_rate"].setText(f"{int(ap.rate_mbps)} Mbps")
+        v["max_rate"].setText(f"{int(ap.rate_mbps)} Mbps" if ap.rate_mbps else dim("Not reported"))
         sec_line_top = sec_html
         sec_secondary = sec_raw if sec_display == sec_derived else sec_derived
         if should_show_secondary_line(sec_display, sec_secondary):
@@ -1261,12 +1395,12 @@ class MainWindowLogicMixin:
         else:
             v["security"].setText(sec_line_top)
         v["security"].setToolTip("")
-        v["wpa_flags"].setText(format_ie_flags(ap.wpa_flags, "WPA IE not present"))
-        v["rsn_flags"].setText(format_ie_flags(ap.rsn_flags, "RSN IE not present"))
-        v["rsn_caps"].setText(esc(ap.rsn_capabilities) or dim("Not advertised"))
-        v["vendor_ies"].setText(esc(ap.vendor_ie_ouis) or dim("Not advertised"))
-        v["wpa_flags"].setToolTip(raw_ie_or_dim(ap.wpa_flags, "WPA IE not present"))
-        v["rsn_flags"].setToolTip(raw_ie_or_dim(ap.rsn_flags, "RSN IE not present"))
+        v["wpa_flags"].setText(format_ie_flags(ap.wpa_flags, "WPA IE not reported"))
+        v["rsn_flags"].setText(format_ie_flags(ap.rsn_flags, "RSN IE not reported"))
+        v["rsn_caps"].setText(esc(ap.rsn_capabilities) or dim("Not reported"))
+        v["vendor_ies"].setText(esc(ap.vendor_ie_ouis) or dim("Not reported"))
+        v["wpa_flags"].setToolTip(raw_ie_or_dim(ap.wpa_flags, "WPA IE not reported"))
+        v["rsn_flags"].setToolTip(raw_ie_or_dim(ap.rsn_flags, "RSN IE not reported"))
         akm_compact = (ap.akm or "").strip()
         akm_verbose = (ap.akm_raw or "").strip()
         akm_primary = choose_primary_detail(akm_compact, akm_verbose)
@@ -1279,7 +1413,7 @@ class MainWindowLogicMixin:
         else:
             v["akm_raw"].setText(dim("AKM unknown"))
         v["akm_raw"].setToolTip("")
-        v["wps_manufacturer"].setText(esc(ap.wps_manufacturer) or dim("Not advertised"))
+        v["wps_manufacturer"].setText(esc(ap.wps_manufacturer) or dim("Not reported"))
         v["pmf"].setText(pmf_html)
         v["chan_util"].setText(util_html)
         v["clients"].setText(
@@ -1287,11 +1421,11 @@ class MainWindowLogicMixin:
         )
         v["roaming"].setText(kvr_html)
         if "ap_name" in v:
-            v["ap_name"].setText(esc(ap.ap_name) or dim("Not advertised"))
+            v["ap_name"].setText(esc(ap.ap_name) or dim("Not reported"))
         if "cisco_tx_power" in v:
             pwr, src = ap.power_level
             v["cisco_tx_power"].setText(
-                f"{pwr:g} dBm  {dim('(' + src + ')')}" if pwr is not None else dim("Not advertised")
+                f"{pwr:g} dBm  {dim('(' + src + ')')}" if pwr is not None else dim("Not reported")
             )
 
         # ── RF analysis & extended IEs ────────────────────────────────────
@@ -1311,7 +1445,7 @@ class MainWindowLogicMixin:
             v["congestion"].setText(dim("—"))
 
         if ap.bss_color is None:
-            v["bss_color"].setText(dim("Not advertised (pre-802.11ax)"))
+            v["bss_color"].setText(dim("Not reported"))
         else:
             txt = f"{ap.bss_color}" + (" (coloring disabled)" if ap.bss_color_disabled else "")
             others = self._color_collisions.get(ap.bssid.lower(), [])
@@ -1329,14 +1463,14 @@ class MainWindowLogicMixin:
             if subs
             else dim("None" if ap.wifi_gen == "WiFi 7" else "N/A (pre-802.11be)")
         )
-        v["ap_power_6g"].setText(esc(ap.he_6ghz_ap_type) or dim("N/A" if ap.band != "6 GHz" else "Not advertised"))
+        v["ap_power_6g"].setText(esc(ap.he_6ghz_ap_type) or dim("N/A" if ap.band != "6 GHz" else "Not reported"))
 
         if ap.mld_mac:
             links = [a for a in self._aps if a.mld_mac == ap.mld_mac and a.bssid != ap.bssid]
             link_txt = ", ".join(f"{a.band} ch {a.channel}" for a in links)
             v["mld"].setText(ap.mld_mac + (f"<br>{dim('Other links seen: ' + link_txt)}" if link_txt else ""))
         else:
-            v["mld"].setText(dim("Not advertised"))
+            v["mld"].setText(dim("Not reported"))
 
         if ap.rnr_neighbors:
             seen = {a.bssid.lower() for a in self._aps}
@@ -1355,7 +1489,7 @@ class MainWindowLogicMixin:
                 rows.append(f"{band_lbl} ch {n.get('channel')} · {b}" + (f" {dim('(' + ', '.join(flags) + ')')}" if flags else ""))
             v["rnr"].setText("<br>".join(rows))
         else:
-            v["rnr"].setText(dim("No Reduced Neighbor Report"))
+            v["rnr"].setText(dim("Reduced Neighbor Report not reported"))
 
         limits = []
         if ap.power_constraint_db is not None:
@@ -1364,7 +1498,7 @@ class MainWindowLogicMixin:
             limits.append(f"TPE: {esc(ap.tpe_summary)}")
         if ap.country_power:
             limits.append(f"Country ({esc(ap.country)}{', ' + esc(ap.country_env) if ap.country_env else ''}): {esc(ap.country_power)}")
-        v["tx_limits"].setText("<br>".join(limits) or dim("Not advertised"))
+        v["tx_limits"].setText("<br>".join(limits) or dim("Not reported"))
 
         if ap.basic_rates or ap.has_11b_rates is not None:
             txt = (f"{ap.basic_rates} Mbps" if ap.basic_rates else dim("none marked"))
@@ -1381,8 +1515,8 @@ class MainWindowLogicMixin:
         else:
             v["last_seen"].setText(dim("Unknown"))
 
-        v["rsnx"].setText(esc(ap.rsnx_caps) or dim("Not advertised"))
-        v["group_mgmt"].setText(esc(ap.group_mgmt_cipher) or dim("Not advertised"))
+        v["rsnx"].setText(esc(ap.rsnx_caps) or dim("Not reported"))
+        v["group_mgmt"].setText(esc(ap.group_mgmt_cipher) or dim("Not reported"))
         if ap.owe_transition_bssid:
             v["owe_pair"].setText(
                 f"{ap.owe_transition_bssid}"
@@ -1407,7 +1541,7 @@ class MainWindowLogicMixin:
                 + f"  {dim(f'({n} BSSID(s) of this SSID share it)')}"
             )
         else:
-            v["mobility_domain"].setText(dim("Not advertised (no 802.11r)"))
+            v["mobility_domain"].setText(dim("Not reported"))
 
     def _show_connection(self):
         def dim(text):
@@ -1504,13 +1638,13 @@ class MainWindowLogicMixin:
         v["beacon_interval"].setText(
             f"{ap.beacon_interval_tu} TU"
             if ap.beacon_interval_tu is not None
-            else dim("Not advertised")
+            else dim("Not reported")
         )
         v["dtim_period"].setText(
-            str(ap.dtim_period) if ap.dtim_period is not None else dim("Not advertised")
+            str(ap.dtim_period) if ap.dtim_period is not None else dim("Not reported")
         )
-        v["rsn_caps"].setText(ap.rsn_capabilities or dim("Not advertised"))
-        v["vendor_ies"].setText(ap.vendor_ie_ouis or dim("Not advertised"))
+        v["rsn_caps"].setText(ap.rsn_capabilities or dim("Not reported"))
+        v["vendor_ies"].setText(ap.vendor_ie_ouis or dim("Not reported"))
         v["signal"].setText(f"{ap.dbm} dBm  ({ap.signal}%)")
         if ap.conn_snr_db is not None:
             v["snr"].setText(f"{ap.conn_snr_db:.0f} dB")
@@ -1675,14 +1809,42 @@ class MainWindowLogicMixin:
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             )
             if ans != QMessageBox.StandardButton.Yes:
+                # The window stays open, so scanning must keep working.
                 event.ignore()
                 return
+
+        # Set only once the close is certain, and before anything below runs
+        # the event loop or stops scanners, so a native scan that finishes
+        # during close cannot start another one.
+        self._closing = True
+        self._start_when_idle = False
+        if busy:
             self.statusBar().showMessage("Stopping capture and restoring the interface…")
             QApplication.processEvents()
             for w in busy:
                 w.shutdown_blocking()
 
         self._save_settings()
+        if IS_MACOS:
+            # CoreWLAN offers no way to cancel an in-flight native scan.
+            # Keep the GUI event loop alive until it returns, instead of
+            # blocking the close handler or destroying a running QThread.
+            self._stop_scanner(wait_ms=0)
+            if not getattr(self, "_waiting_for_native_scan", False):
+                self._waiting_for_native_scan = True
+                timer = getattr(self, "_location_timer", None)
+                if timer is not None:
+                    timer.stop()
+                # Connect before observing isRunning(): the native scan can
+                # finish at any moment, including during that observation.
+                for sc in self._retired_scanners:
+                    sc.finished.connect(self.close)
+            pending = [sc for sc in self._retired_scanners if sc.isRunning()]
+            if pending:
+                event.ignore()
+                self.setEnabled(False)
+                self.statusBar().showMessage("Waiting for the current macOS Wi-Fi scan to finish before closing…")
+                return
         self._stop_scanner(wait_ms=None)
         for sc in list(self._retired_scanners):
             sc.stop(wait_ms=None)
@@ -1714,7 +1876,7 @@ class MainWindowLogicMixin:
         if 0 <= idx < self._interval_combo.count():
             self._interval_combo.setCurrentIndex(idx)
         self._linger_spin.setValue(_int("scan/linger_s", self._linger_spin.value()))
-        src = st.value("scan/source", "iw")
+        src = st.value("scan/source", self._data_source)
         if src in self._source_actions:
             self._data_source = src
             self._source_actions[src].setChecked(True)
@@ -1958,6 +2120,11 @@ class MainWindowLogicMixin:
         self.statusBar().showMessage(f"Reviewing {name}")
 
     def _end_review_banner(self) -> None:
+        if self._review_mode:
+            # A saved session can come from a different machine or backend.
+            # Its beacon/cache evidence must never overwrite fresh scans.
+            for cache in (self._sticky_cache, self._iw_cache, self._iw_seen_at, self._conn_counter_prev):
+                cache.clear()
         self._review_mode = False
         self._review_banner.hide()
 

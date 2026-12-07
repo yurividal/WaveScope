@@ -14,7 +14,7 @@ from .main_window_logic import load_issue_settings
 
 
 class MainWindow(MainWindowLogicMixin, MainWindowUIMixin, QMainWindow):
-    def __init__(self):
+    def __init__(self, *, start_scanner: bool = True):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} v{VERSION}")
         self.resize(1400, 850)
@@ -31,6 +31,13 @@ class MainWindow(MainWindowLogicMixin, MainWindowUIMixin, QMainWindow):
         # kept referenced so Qt never destroys a running QThread.
         self._retired_scanners: List[WiFiScanner] = []
         self._scanner: Optional[WiFiScanner] = None
+        # Each start/pause bumps this. Scanner signals carry the generation
+        # they were started with and are ignored once it is no longer current.
+        self._scan_generation = 0
+        # Resume (or a source change) asked for a scan while a native call
+        # that cannot be cancelled is still running.
+        self._start_when_idle = False
+        self._closing = False
         # Latest cross-AP analysis (congestion / BSS color / roaming)
         self._channel_stats: Dict[Tuple[str, int], ChannelStats] = {}
         self._color_collisions: Dict[str, List[AccessPoint]] = {}
@@ -80,8 +87,9 @@ class MainWindow(MainWindowLogicMixin, MainWindowUIMixin, QMainWindow):
         self._model.rows_changed.connect(self._auto_size_table_columns)
 
         self._restore_settings()
-        self._start_scanner()
-        self._status("Scanning…")
+        if start_scanner:
+            self._start_scanner()
+            self._status("Scanning…")
         # First run (no IEEE OUI JSON yet): offer the download in a banner —
         # never a modal dialog, so the first window is always the main window.
         if not OUI_JSON_PATH.exists():
